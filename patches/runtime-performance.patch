@@ -1,0 +1,204 @@
+--- a/src/rt/ge.c
++++ b/src/rt/ge.c
+@@ -1633,6 +1633,17 @@
+ GeRgb ge_blend_rgb(
+     uint32_t mode, uint32_t fixed_a, uint32_t fixed_b,
+     uint32_t source, uint32_t destination) {
++    /* Common additive source-alpha blend. Same integer rounding as blend_term. */
++    if ((mode & 0x7ffu) == 0x32u) {
++        int sa = (int)(source >> 24);
++        int da = 255 - sa;
++        GeRgb fast = {
++            blend_term(source & 255u, sa) + blend_term(destination & 255u, da),
++            blend_term((source >> 8) & 255u, sa) + blend_term((destination >> 8) & 255u, da),
++            blend_term((source >> 16) & 255u, sa) + blend_term((destination >> 16) & 255u, da)
++        };
++        return fast;
++    }
+     GeRgb result = {0};
+     int *components[3] = {&result.r, &result.g, &result.b};
+     uint32_t equation = (mode >> 8) & 7u;
+@@ -1746,7 +1757,7 @@
+             g = blended.g;
+             b = blended.b;
+         }
+-        a = stencil;
++        a = stencil < 0 ? (((ge.fbfmt & 3u) == 1u) ? (da >= 128 ? 255 : 0) : da) : stencil;
+         if (ge.dither_enable) {
+             int d = ge.dith[y & 3][x & 3];
+             r += d;
+@@ -1806,6 +1817,10 @@
+     if (!pixel_in_bounds(x, y)) return;
+     if (ge.clear) {
+         put_px_rgba_raw(x, y, r, g, b, a, a);
++        return;
++    }
++    if (!ge.stencil_test_enable) {
++        put_px_rgba_raw(x, y, r, g, b, a, -1);
+         return;
+     }
+     uint8_t stencil = read_stencil_px(x, y);
+@@ -3421,9 +3436,57 @@
+         ((ge.tex_filter >> 8) & 1u) != 0;
+     float sample_x = linear ? 0.5f : 0.0f;
+     float sample_y = linear ? 0.5f : 0.0f;
+-    for (int y=ya; y<yb; y++) {
++    /* Skip pixels outside the same bounds checked by put_px_rgba. Preserve original UV origin. */
++    int x0=xa>0?xa:0, y0=ya>0?ya:0;
++    int x1=xb<480?xb:480, y1=yb<272?yb:272;
++    if (x0<ge.scis_x1) x0=ge.scis_x1;
++    if (y0<ge.scis_y1) y0=ge.scis_y1;
++    if (x1>ge.scis_x2+1) x1=ge.scis_x2+1;
++    if (y1>ge.scis_y2+1) y1=ge.scis_y2+1;
++    if (s_stat_on>0) { x0=xa; y0=ya; x1=xb; y1=yb; }
++    /* Simple opaque sprite path: preserve the framebuffer's stencil bits
++     * exactly, without unpacking/repacking destination RGB. No state is
++     * skipped when depth, stencil, blending, masks, logic or dither apply. */
++    if (!use_z && !ge.stencil_test_enable && !ge.blend_enable &&
++        !ge.logic_op_enable && !ge.mask_rgb && !ge.mask_alpha &&
++        !ge.dither_enable && s_stat_on <= 0) {
++        uint32_t stride = ge.fbw ? ge.fbw : 512;
++        uint32_t fb = ge_fb_addr();
++        unsigned fmt = ge.fbfmt & 3u;
++        unsigned long writes = 0, nonblack = 0;
++        for (int y=y0; y<y1; y++) {
++            float fv = v0 + ((float)(y - ya) + sample_y) * uvv;
++            uint32_t row = fb + (uint32_t)(y * (int)stride) * (fmt == 3 ? 4u : 2u);
++            for (int x=x0; x<x1; x++) {
++                float u = u0 + ((float)(x - xa) + sample_x) * uw;
++                int r,g,b,a;
++                if (!shade(u,fv,fog,p1->r,p1->g,p1->b,p1->a,&r,&g,&b,&a)) continue;
++                r=clamp8(r); g=clamp8(g); b=clamp8(b);
++                if (fmt == 3) {
++                    uint32_t addr = row + (uint32_t)x*4;
++                    MEM_W32(addr, (MEM_R32(addr)&0xff000000u)|pack8888(r,g,b,0));
++                } else {
++                    uint32_t addr = row + (uint32_t)x*2;
++                    uint16_t color;
++                    if (fmt == 0) color = pack565(r,g,b);
++                    else if (fmt == 1) color = (MEM_R16(addr)&0x8000u)|pack5551(r,g,b,0);
++                    else color = (MEM_R16(addr)&0xf000u)|pack4444(r,g,b,0);
++                    MEM_W16(addr,color);
++                }
++                writes++;
++                if (r | g | b) nonblack++;
++            }
++        }
++        extern unsigned long g_list_writes, g_list_nonblack;
++        g_list_writes += writes;
++        g_list_nonblack += nonblack;
++        g_ge_pixels += writes;
++        if (s_in3d) s_stat.px3d += writes; else s_stat.px2d += writes;
++        return;
++    }
++    for (int y=y0; y<y1; y++) {
+         float fv = v0 + ((float)(y - ya) + sample_y) * uvv;
+-        for (int x=xa; x<xb; x++) {
++        for (int x=x0; x<x1; x++) {
+             float u = u0 + ((float)(x - xa) + sample_x) * uw;
+             int r,g,b,a;
+             if (!shade(u,fv,fog,p1->r,p1->g,p1->b,p1->a,&r,&g,&b,&a)) continue;
+--- a/src/rt/audio_xaudio2.cpp
++++ b/src/rt/audio_xaudio2.cpp
+@@ -16,10 +16,11 @@
+ 
+ #define SAMPLE_RATE 44100
+ #define BLOCK_FRAMES 256
+-#define BUFFER_COUNT 8
++#define BUFFER_COUNT 32
+ #define PADDING_FADE_FRAMES 64
+-#define RESUME_PREBUFFER_FRAMES (BUFFER_COUNT * BLOCK_FRAMES * 2)
+-#define RESUME_MAX_WAIT_MS 500
++#define RESUME_PREBUFFER_FRAMES (4 * BLOCK_FRAMES)
++#define RESUME_MAX_WAIT_MS 40
++#define PADDING_LOW_WATERMARK 4
+ 
+ static SrAudioMixer s_mixer;
+ static CRITICAL_SECTION s_lock;
+@@ -145,8 +146,13 @@
+ }
+ 
+ static int guest_audio_ready(int available) {
+-    if (available < BLOCK_FRAMES) return 0;
+-    if (!s_padding_active) {
++    /* Only prebuffer at startup or a genuine drain. After a short gap,
++     * immediately queue real guest audio instead of extending the silence. */
++    if (available < BLOCK_FRAMES) {
++        if (!s_playback_started) s_pending_audio_qpc.QuadPart = 0;
++        return 0;
++    }
++    if (s_playback_started || available >= RESUME_PREBUFFER_FRAMES) {
+         s_pending_audio_qpc.QuadPart = 0;
+         return 1;
+     }
+@@ -154,11 +160,11 @@
+     QueryPerformanceCounter(&now);
+     if (!s_pending_audio_qpc.QuadPart)
+         s_pending_audio_qpc = now;
+-    if (available >= RESUME_PREBUFFER_FRAMES)
+-        return 1;
+-    return
+-        now.QuadPart - s_pending_audio_qpc.QuadPart >=
+-        s_qpc_frequency.QuadPart * RESUME_MAX_WAIT_MS / 1000;
++    if (now.QuadPart - s_pending_audio_qpc.QuadPart <
++        s_qpc_frequency.QuadPart * RESUME_MAX_WAIT_MS / 1000)
++        return 0;
++    s_pending_audio_qpc.QuadPart = 0;
++    return 1;
+ }
+ 
+ static void fill_device_queue(void) {
+@@ -187,7 +193,12 @@
+         int available = sr_audio_mixer_available(&s_mixer);
+         LeaveCriticalSection(&s_lock);
+         int guest_audio = guest_audio_ready(available);
+-        if (!guest_audio && !s_playback_started) break;
++        /* Queue real audio as far ahead as possible. Do not turn all
++         * remaining hardware slots into silence while the guest catches up.
++         * A small silence reserve is enough to prevent hardware starvation. */
++        if (!guest_audio &&
++            (!s_playback_started || state.BuffersQueued >= PADDING_LOW_WATERMARK))
++            break;
+         if (!submit_block(guest_audio)) break;
+         s_playback_started = 1;
+         state.BuffersQueued++;
+@@ -238,10 +249,11 @@
+ }
+ 
+ static DWORD WINAPI feeder(void *) {
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+     while (InterlockedCompareExchange(&s_run, 1, 1)) {
+         fill_device_queue();
+         log_progress();
+-        WaitForSingleObject(s_event, 100);
++        WaitForSingleObject(s_event, 5);
+         if (s_voice_error) break;
+     }
+     return 0;
+--- a/Makefile
++++ b/Makefile
+@@ -200,11 +200,11 @@
+ 	@mkdir -p $(BUILD_DIR)
+ 	$(PYTHON) tools/imports.py $(GAME_ELF) $(GAME_BASE) --toml=$@
+ 
+-# ge.c is the software rasterizer fallback, compile with -O2
++# ge.c is the software rasterizer fallback, compile with -O3
+ $(RT_GE_O): src/rt/ge.c src/rt/ge_patch_math.h src/rt/ge_tnl.h \
+             src/rt/ge_shared.h src/rt/recomp.h
+ 	@mkdir -p $(BUILD_DIR)
+-	$(CC) -O2 -fno-math-errno -Wall -Wextra -Isrc/rt -c src/rt/ge.c -o $@
++	$(CC) -O3 -fno-math-errno -Wall -Wextra -Isrc/rt -c src/rt/ge.c -o $@
+ 
+ $(BUILD_DIR)/at3_%.o: third_party/at3_standalone/%.cpp
+ 	@mkdir -p $(BUILD_DIR)
+--- a/src/rt/hle.c
++++ b/src/rt/hle.c
+@@ -5291,6 +5291,8 @@
+     sr_hle_register(0xeeda2e54, "sceDisplayGetFrameBuf", h_DisplayGetFrameBuf);
+     sr_hle_register(0x984c27e7, "sceDisplayWaitVblankStart", h_DisplayWaitVblank);
+     sr_hle_register(0x46f186c3, "sceDisplayWaitVblankStartCB", h_DisplayWaitVblankCB);
++    sr_hle_register(0x36cdfade, "sceDisplayWaitVblank", h_DisplayWaitVblank);
++    sr_hle_register(0x8eb9ec49, "sceDisplayWaitVblankCB", h_DisplayWaitVblankCB);
+     sr_hle_register(0x9c6eaad7, "sceDisplayGetVcount", h_DisplayGetVcount);
+     sr_hle_register(0x773dd3a3, "sceDisplayGetCurrentHcount", h_DisplayGetCurrentHcount);
+     sr_hle_register(0x210eab3a, "sceDisplayGetAccumulatedHcount", h_DisplayGetAccumulatedHcount);
