@@ -79,3 +79,10 @@ timeout rollback, media digest check, staged commit and a temporary desktop
 shortcut. No real game preparation, normal unlock flow, full installer or
 RecompLauncher launch path was validated. The approved local builds, original
 media, existing saves and existing desktop were left unchanged.
+
+## Setup interface and nested package layout
+
+- Windows Forms setup with progress bar and disabled controls during work compiled successfully.
+- Synthetic setup transaction regression tests passed.
+- Synthetic ZIP with game/App.exe, a root recomplauncher.json and byte-identical installer passed schema and archive checks using the locally saved SDK schema.
+- This is a source-only verification. No production remaster preparation, game installer or actual Easy Setup launch was validated.

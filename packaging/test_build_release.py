@@ -13,31 +13,32 @@ with tempfile.TemporaryDirectory() as tmp:
     stage = root / "stage"
     stage.mkdir()
     (stage/"Installer.exe").write_bytes(b"MZ synthetic installer fixture")
-    (stage/"App.exe").write_bytes(b"MZ synthetic runtime fixture")
+    (stage/"game").mkdir()
+    (stage/"game"/"App.exe").write_bytes(b"MZ synthetic runtime fixture")
     manifest = {"$schema":"https://recomplauncher.com/schema/recomplauncher.json",
         "format":1, "name":"Synthetic test",
         "inputs":[{"id":"game","label":"Original ISO","role":"game",
             "formats":[{"type":"file","extensions":["iso"]}]}],
-        "start":{"program":["App.exe"],"args":["--play","{data}"]},
-        "prepare":{"program":["App.exe"],"args":["--prepare","{input:game}","{data}"],
+        "start":{"program":["game/App.exe"],"args":["--play","{data}"]},
+        "prepare":{"program":["game/App.exe"],"args":["--prepare","{input:game}","{data}"],
             "done":["{data}/prepared"]}}
     (stage/"recomplauncher.json").write_text(json.dumps(manifest))
     archive = "Demo-v1-Windows-x64.zip"
-    result = build(stage, "Installer.exe", ["App.exe"], root/"output", archive, schema)
+    result = build(stage, "Installer.exe", ["game/App.exe"], root/"output", archive, schema)
     with zipfile.ZipFile(result/archive) as z:
         assert z.read("Installer.exe") == (result/"Installer.exe").read_bytes()
-        assert set(z.namelist()) == {"Installer.exe","App.exe","recomplauncher.json"}
+        assert set(z.namelist()) == {"Installer.exe","game/App.exe","recomplauncher.json"}
     assert (result/"SHA256SUMS.txt").exists()
     (stage/"commercial.iso").write_bytes(b"fixture")
     try:
-        build(stage, "Installer.exe", ["App.exe","commercial.iso"], root/"bad", archive, schema)
+        build(stage, "Installer.exe", ["game/App.exe","commercial.iso"], root/"bad", archive, schema)
         raise AssertionError("Accepted ISO")
     except ValueError:
         pass
     manifest["prepare"]["program"] = ["Missing.exe"]
     (stage/"recomplauncher.json").write_text(json.dumps(manifest))
     try:
-        build(stage, "Installer.exe", ["App.exe"], root/"bad", archive, schema)
+        build(stage, "Installer.exe", ["game/App.exe"], root/"bad", archive, schema)
         raise AssertionError("Accepted missing executable")
     except ValueError:
         pass
